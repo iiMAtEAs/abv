@@ -1,3 +1,378 @@
+-- ABOVE COOKIE FACTORY
+-- Auto click, golden cookies, daily orders, auto buy, auto rebirth
+-- Stop: getgenv().AboveCookieStop()
+
+local env = (getgenv and getgenv()) or _G
+if env.AboveCookieStop then pcall(env.AboveCookieStop) end
+
+repeat task.wait() until game:IsLoaded()
+
+local Players = game:GetService("Players")
+local RS      = game:GetService("RunService")
+local player  = Players.LocalPlayer
+
+-- ─── CONFIG ──────────────────────────────────
+local CPS = 25
+
+-- ─── STATE ───────────────────────────────────
+local running     = true
+local cookieState = nil
+local cookieAt    = 0
+local clickBudget = 0
+local clickAt     = 0
+local buyAt       = 0
+local buyWait     = 0
+local nextRebirth = 0
+local nextOpen    = 0
+local nextDaily   = 0
+local nextModifier = 0
+local liveState   = nil
+
+-- ─── REMOTES ─────────────────────────────────
+local shared  = game:GetService("ReplicatedStorage"):WaitForChild("Shared")
+local Remotes = require(shared.Remotes)
+
+local function getRemote(name)
+    local ok, r = pcall(function() return Remotes.get(Remotes[name]) end)
+    return ok and r or nil
+end
+
+-- ─── MODULES ─────────────────────────────────
+local CookieConfig, CookieRules
+pcall(function() CookieConfig = require(shared.Config.CookieConfig) end)
+pcall(function()
+    CookieRules = require(player.PlayerScripts.Client.Controllers:WaitForChild("CookieRules", 10))
+end)
+
+-- ─── LIVE MODULE ─────────────────────────────
+local function getLiveState()
+    if liveState ~= nil then return liveState or nil end
+    local ok, m = pcall(function()
+        local ctrl = player.PlayerScripts.Client.Controllers:FindFirstChild("CookieState")
+        return ctrl and require(ctrl)
+    end)
+    local valid = ok and type(m) == "table"
+        and type(rawget(m, "click")) == "function"
+        and type(rawget(m, "get"))   == "function"
+    liveState = valid and m or false
+    return valid and m or nil
+end
+
+-- ─── COOKIE STATE LISTENER ───────────────────
+local stateConn
+pcall(function()
+    stateConn = Remotes.get(Remotes.CookieState).OnClientEvent:Connect(function(s)
+        if type(s) == "table" then
+            cookieState = s
+            cookieAt    = os.clock()
+        end
+    end)
+end)
+
+-- ─── HELPERS ─────────────────────────────────
+local function cookieCount()
+    local s = cookieState
+    if not s then return 0 end
+    return (s.cookies or 0) + (s.cps or 0) * (os.clock() - cookieAt)
+end
+
+local function Short(n)
+    n = tonumber(n) or 0
+    for _, t in ipairs({ {1e12,"T"},{1e9,"B"},{1e6,"M"},{1e3,"K"} }) do
+        if n >= t[1] then return string.format("%.2f%s", n/t[1], t[2]) end
+    end
+    return tostring(math.floor(n))
+end
+
+-- ─── OPEN FACTORY ────────────────────────────
+local function openFactory(now)
+    local r = getRemote("CookieOpen")
+    if r and now >= nextOpen then
+        nextOpen = now + 3
+        pcall(r.FireServer, r)
+    end
+end
+
+-- ─── CLICK COOKIES ───────────────────────────
+local clickBusy = false
+
+local function clickCookies(now)
+    local r = getRemote("CookieClick")
+    if not r then return end
+
+    clickBudget = math.min(math.max(4, CPS),
+        clickBudget + (now - clickAt) * math.clamp(CPS, 1, 30))
+    clickAt = now
+
+    local n = math.floor(clickBudget)
+    if n <= 0 or clickBusy then return end
+    clickBudget = clickBudget - n
+    clickBusy   = true
+
+    task.spawn(function()
+        local live = getLiveState()
+        for _ = 1, n do
+            if not running then break end
+            local clicked = false
+            if live then
+                local ok, a, b = pcall(function()
+                    if live.get() == nil then return false, false end
+                    return true, live.click()
+                end)
+                if ok and a and b then clicked = true end
+            end
+            if not clicked then pcall(r.FireServer, r) end
+        end
+        clickBusy = false
+    end)
+end
+
+-- ─── GOLDEN COOKIES ──────────────────────────
+local boostConn
+pcall(function()
+    boostConn = Remotes.get(Remotes.CookieBoostSpawn).OnClientEvent:Connect(function(id, timeLeft)
+        if not running or not cookieState then return end
+        local delay = math.min(1 + math.random() * 1.5, math.max(0.3, (tonumber(timeLeft) or 13) - 1))
+        task.delay(delay, function()
+            if not running then return end
+            local r = getRemote("CookieBoostClaim")
+            if r then pcall(r.FireServer, r, id) end
+        end)
+    end)
+end)
+
+-- ─── MODIFIER ────────────────────────────────
+local function catchModifier(s, now)
+    if type(s.modifierOffer) ~= "table" or #s.modifierOffer == 0 then return end
+    if now < nextModifier then return end
+    nextModifier = now + 5
+    local r = getRemote("CookiePickModifier")
+    if r then pcall(r.FireServer, r, s.modifierOffer[1]) end
+end
+
+-- ─── DAILY ORDERS ────────────────────────────
+local function claimDaily(s, now)
+    if not CookieConfig or not CookieRules then return end
+    if now < nextDaily then return end
+    nextDaily = now + 5
+    local r = getRemote("CookieClaimDaily")
+    if not r then return end
+    for _, order in ipairs(CookieConfig.Progression and CookieConfig.Progression.DailyOrders or {}) do
+        local ok, ready, claimed = pcall(CookieRules.order, s, order)
+        if ok and ready and not claimed then
+            pcall(r.FireServer, r, order.id)
+        end
+    end
+end
+
+-- ─── AUTO BUY ────────────────────────────────
+local function autoBuy(s, now)
+    if not CookieConfig or not CookieRules then return end
+    if now < buyWait then return end
+    if buyAt and cookieAt < buyAt and now - buyAt < 6 then return end
+
+    local coins = cookieCount()
+    local cps   = math.max(s.cps or 0, 0.001)
+    local r     = getRemote("CookieBuy")
+    if not r then return end
+
+    local function buy(kind, id, amount)
+        pcall(r.FireServer, r, kind, id, amount)
+        buyAt, buyWait = now, now + 0.5
+        nextOpen = math.min(nextOpen, now + 0.5)
+    end
+
+    -- 1. recipes first (one-time unlocks, always buy immediately)
+    for _, rec in ipairs(CookieConfig.Recipes and CookieConfig.Recipes.List or {}) do
+        local ok, state = pcall(CookieRules.recipe, s, rec, coins)
+        if ok and state == "buy" then buy("recipe", rec.id, nil); return end
+    end
+
+    -- build a scored list of upgrades and workers
+    -- score = CPS gained per coin spent (higher = better ROI)
+    -- also track how long until affordable at current CPS
+
+    local options = {}
+
+    -- upgrades
+    for _, upg in ipairs(CookieConfig.Upgrades and CookieConfig.Upgrades.List or {}) do
+        local price = tonumber(upg.price) or math.huge
+        if price < math.huge then
+            local ok, state = pcall(CookieRules.upgrade, s, upg, coins)
+            if ok and (state == "buy" or state == "wait") then
+                local gain     = cps * 0.1
+                local secsAway = price <= coins and 0 or (price - coins) / cps
+                options[#options+1] = {
+                    kind      = "upgrade",
+                    id        = upg.id,
+                    amount    = nil,
+                    price     = price,
+                    score     = gain / price,
+                    canAfford = (state == "buy"),
+                    secsAway  = secsAway,
+                }
+            end
+        end
+    end
+
+    -- workers
+    -- only consider workers at or above the highest tier already owned
+    local highestTierOwned = 0
+    for i, prod in ipairs(CookieConfig.Producers and CookieConfig.Producers.List or {}) do
+        local count = s.producers and s.producers[prod.id]
+        if type(count) == "number" and count > 0 then
+            if i > highestTierOwned then highestTierOwned = i end
+        end
+    end
+
+    local prodList = CookieConfig.Producers and CookieConfig.Producers.List or {}
+    for i, prod in ipairs(prodList) do
+        if i >= highestTierOwned then
+            local ok1, st1, _, cost1 = pcall(CookieRules.producer, s, prod, coins, 1)
+            -- also get price when unaffordable by checking with huge coins
+            local price = cost1
+            if not (ok1 and type(cost1) == "number" and cost1 > 0) then
+                local ok2, _, _, c2 = pcall(CookieRules.producer, s, prod, math.huge, 1)
+                if ok2 and type(c2) == "number" and c2 > 0 then price = c2 else price = nil end
+            end
+            if price then
+                local gain = prod.cps or 0
+                if gain > 0 then
+                    local canAfford = ok1 and st1 == "buy"
+                    local secsAway  = price <= coins and 0 or (price - coins) / cps
+                    options[#options+1] = {
+                        kind      = "producer",
+                        id        = prod.id,
+                        prod      = prod,
+                        amount    = 1,
+                        price     = price,
+                        score     = gain / price,
+                        canAfford = canAfford,
+                        secsAway  = secsAway,
+                    }
+                end
+            end
+        end
+    end
+
+    if #options == 0 then return end
+
+    -- sort by score descending (best ROI first)
+    table.sort(options, function(a, b) return a.score > b.score end)
+
+    local best = options[1]
+
+    -- if we can afford the best ROI option, buy it (bulk if worker)
+    if best.canAfford then
+        if best.kind == "producer" then
+            -- try to bulk buy as many as possible
+            for _, amt in ipairs({100, 10, 1}) do
+                local ok, state = pcall(CookieRules.producer, s, best.prod, coins, amt)
+                if ok and state == "buy" then buy("producer", best.id, amt); return end
+            end
+        else
+            buy(best.kind, best.id, best.amount)
+        end
+        return
+    end
+
+    -- best is not affordable — check if we can get there within 10 minutes
+    local TEN_MINS = 600
+    if best.secsAway <= TEN_MINS then
+        -- worth saving for — don't buy anything else
+        return
+    end
+
+    -- best takes more than 10 minutes — fall back to the next best affordable option
+    for _, opt in ipairs(options) do
+        if opt ~= best and opt.canAfford then
+            if opt.kind == "producer" then
+                for _, amt in ipairs({100, 10, 1}) do
+                    local ok, state = pcall(CookieRules.producer, s, opt.prod, coins, amt)
+                    if ok and state == "buy" then buy("producer", opt.id, amt); return end
+                end
+            else
+                buy(opt.kind, opt.id, opt.amount)
+            end
+            return
+        end
+    end
+end
+
+-- ─── AUTO REBIRTH ────────────────────────────
+local rebirthWhy = "checking..."
+
+local function rebirthReady(s, now)
+    if not CookieConfig or not CookieRules then return false, "modules not loaded" end
+    local minTier = CookieConfig.Game and CookieConfig.Game.RebirthMinWorkbenchTier or 2
+    if (tonumber(player:GetAttribute("WorkbenchTier")) or 0) < minTier then
+        return false, "need Workbench " .. minTier
+    end
+    local earned = math.max(0, cookieCount() - (s.cookies or 0))
+    local ready
+    local ok, r = pcall(CookieRules.rebirthReady, s, earned)
+    if ok then ready = r end
+    if ready == nil then
+        ready = type(s.runEarned) == "number"
+            and type(s.rebirthNeed) == "number"
+            and s.runEarned + earned >= s.rebirthNeed
+    end
+    if not ready then
+        return false, string.format("%s / %s baked",
+            Short((s.runEarned or 0) + earned), Short(s.rebirthNeed or 0))
+    end
+    return true, "ready"
+end
+
+local function doRebirth(s, now)
+    if now < nextRebirth then return end
+    local ok, why = rebirthReady(s, now)
+    rebirthWhy = why
+    if not ok then return end
+    local r = getRemote("CookieRebirth")
+    if not r then rebirthWhy = "remote missing"; return end
+    pcall(r.FireServer, r)
+    nextRebirth = now + 5
+    buyAt = now
+    nextOpen = math.min(nextOpen, now + 1)
+    print("[Cookie] Rebirth triggered!")
+end
+
+-- ─── MAIN LOOP ───────────────────────────────
+local conn = RS.Heartbeat:Connect(function()
+    if not running then return end
+    local now = os.clock()
+
+    -- keep factory open
+    local stale = not cookieState or now - cookieAt > 10 or (buyAt and cookieAt < buyAt)
+    if stale then openFactory(now) end
+    if not cookieState then return end
+
+    local s = cookieState
+
+    doRebirth(s, now)
+    clickCookies(now)
+    catchModifier(s, now)
+    claimDaily(s, now)
+    autoBuy(s, now)
+end)
+
+-- ─── STOP ────────────────────────────────────
+env.AboveCookieStop = function()
+    running = false
+    if conn       then conn:Disconnect() end
+    if stateConn  then pcall(stateConn.Disconnect,  stateConn)  end
+    if boostConn  then pcall(boostConn.Disconnect,   boostConn)  end
+    local r = getRemote("CookieClose")
+    if r then pcall(r.FireServer, r) end
+    print("[Cookie] Stopped")
+end
+
+print("[Cookie] Running at " .. CPS .. " CPS. Stop: getgenv().AboveCookieStop()")
+
+
+
+
 -- ABOVE SLIME FARMER
 -- Stop at any time: getgenv().AboveFarmerStop()
 
@@ -853,353 +1228,3 @@ end)
 print("[AboveFarmer] Loaded. Stop with: getgenv().AboveFarmerStop()")
 
 
-
--- ABOVE COOKIE FACTORY
--- Auto click, golden cookies, daily orders, auto buy, auto rebirth
--- Stop: getgenv().AboveCookieStop()
-
-local env = (getgenv and getgenv()) or _G
-if env.AboveCookieStop then pcall(env.AboveCookieStop) end
-
-repeat task.wait() until game:IsLoaded()
-
-local Players = game:GetService("Players")
-local RS      = game:GetService("RunService")
-local player  = Players.LocalPlayer
-
--- ─── CONFIG ──────────────────────────────────
-local CPS = 25
-
--- ─── STATE ───────────────────────────────────
-local running     = true
-local cookieState = nil
-local cookieAt    = 0
-local clickBudget = 0
-local clickAt     = 0
-local buyAt       = 0
-local buyWait     = 0
-local nextRebirth = 0
-local nextOpen    = 0
-local nextDaily   = 0
-local nextModifier = 0
-local liveState   = nil
-
--- ─── REMOTES ─────────────────────────────────
-local shared  = game:GetService("ReplicatedStorage"):WaitForChild("Shared")
-local Remotes = require(shared.Remotes)
-
-local function getRemote(name)
-    local ok, r = pcall(function() return Remotes.get(Remotes[name]) end)
-    return ok and r or nil
-end
-
--- ─── MODULES ─────────────────────────────────
-local CookieConfig, CookieRules
-pcall(function() CookieConfig = require(shared.Config.CookieConfig) end)
-pcall(function()
-    CookieRules = require(player.PlayerScripts.Client.Controllers:WaitForChild("CookieRules", 10))
-end)
-
--- ─── LIVE MODULE ─────────────────────────────
-local function getLiveState()
-    if liveState ~= nil then return liveState or nil end
-    local ok, m = pcall(function()
-        local ctrl = player.PlayerScripts.Client.Controllers:FindFirstChild("CookieState")
-        return ctrl and require(ctrl)
-    end)
-    local valid = ok and type(m) == "table"
-        and type(rawget(m, "click")) == "function"
-        and type(rawget(m, "get"))   == "function"
-    liveState = valid and m or false
-    return valid and m or nil
-end
-
--- ─── COOKIE STATE LISTENER ───────────────────
-local stateConn
-pcall(function()
-    stateConn = Remotes.get(Remotes.CookieState).OnClientEvent:Connect(function(s)
-        if type(s) == "table" then
-            cookieState = s
-            cookieAt    = os.clock()
-        end
-    end)
-end)
-
--- ─── HELPERS ─────────────────────────────────
-local function cookieCount()
-    local s = cookieState
-    if not s then return 0 end
-    return (s.cookies or 0) + (s.cps or 0) * (os.clock() - cookieAt)
-end
-
-local function Short(n)
-    n = tonumber(n) or 0
-    for _, t in ipairs({ {1e12,"T"},{1e9,"B"},{1e6,"M"},{1e3,"K"} }) do
-        if n >= t[1] then return string.format("%.2f%s", n/t[1], t[2]) end
-    end
-    return tostring(math.floor(n))
-end
-
--- ─── OPEN FACTORY ────────────────────────────
-local function openFactory(now)
-    local r = getRemote("CookieOpen")
-    if r and now >= nextOpen then
-        nextOpen = now + 3
-        pcall(r.FireServer, r)
-    end
-end
-
--- ─── CLICK COOKIES ───────────────────────────
-local clickBusy = false
-
-local function clickCookies(now)
-    local r = getRemote("CookieClick")
-    if not r then return end
-
-    clickBudget = math.min(math.max(4, CPS),
-        clickBudget + (now - clickAt) * math.clamp(CPS, 1, 30))
-    clickAt = now
-
-    local n = math.floor(clickBudget)
-    if n <= 0 or clickBusy then return end
-    clickBudget = clickBudget - n
-    clickBusy   = true
-
-    task.spawn(function()
-        local live = getLiveState()
-        for _ = 1, n do
-            if not running then break end
-            local clicked = false
-            if live then
-                local ok, a, b = pcall(function()
-                    if live.get() == nil then return false, false end
-                    return true, live.click()
-                end)
-                if ok and a and b then clicked = true end
-            end
-            if not clicked then pcall(r.FireServer, r) end
-        end
-        clickBusy = false
-    end)
-end
-
--- ─── GOLDEN COOKIES ──────────────────────────
-local boostConn
-pcall(function()
-    boostConn = Remotes.get(Remotes.CookieBoostSpawn).OnClientEvent:Connect(function(id, timeLeft)
-        if not running or not cookieState then return end
-        local delay = math.min(1 + math.random() * 1.5, math.max(0.3, (tonumber(timeLeft) or 13) - 1))
-        task.delay(delay, function()
-            if not running then return end
-            local r = getRemote("CookieBoostClaim")
-            if r then pcall(r.FireServer, r, id) end
-        end)
-    end)
-end)
-
--- ─── MODIFIER ────────────────────────────────
-local function catchModifier(s, now)
-    if type(s.modifierOffer) ~= "table" or #s.modifierOffer == 0 then return end
-    if now < nextModifier then return end
-    nextModifier = now + 5
-    local r = getRemote("CookiePickModifier")
-    if r then pcall(r.FireServer, r, s.modifierOffer[1]) end
-end
-
--- ─── DAILY ORDERS ────────────────────────────
-local function claimDaily(s, now)
-    if not CookieConfig or not CookieRules then return end
-    if now < nextDaily then return end
-    nextDaily = now + 5
-    local r = getRemote("CookieClaimDaily")
-    if not r then return end
-    for _, order in ipairs(CookieConfig.Progression and CookieConfig.Progression.DailyOrders or {}) do
-        local ok, ready, claimed = pcall(CookieRules.order, s, order)
-        if ok and ready and not claimed then
-            pcall(r.FireServer, r, order.id)
-        end
-    end
-end
-
--- ─── AUTO BUY ────────────────────────────────
-local function autoBuy(s, now)
-    if not CookieConfig or not CookieRules then return end
-    if now < buyWait then return end
-    if buyAt and cookieAt < buyAt and now - buyAt < 6 then return end
-
-    local coins = cookieCount()
-    local cps   = math.max(s.cps or 0, 0.001)
-    local r     = getRemote("CookieBuy")
-    if not r then return end
-
-    local function buy(kind, id, amount)
-        pcall(r.FireServer, r, kind, id, amount)
-        buyAt, buyWait = now, now + 0.5
-        nextOpen = math.min(nextOpen, now + 0.5)
-    end
-
-    -- 1. recipes first (one-time unlocks, always buy immediately)
-    for _, rec in ipairs(CookieConfig.Recipes and CookieConfig.Recipes.List or {}) do
-        local ok, state = pcall(CookieRules.recipe, s, rec, coins)
-        if ok and state == "buy" then buy("recipe", rec.id, nil); return end
-    end
-
-    -- build a scored list of upgrades and workers
-    -- score = CPS gained per coin spent (higher = better ROI)
-    -- also track how long until affordable at current CPS
-
-    local options = {}
-
-    -- upgrades
-    for _, upg in ipairs(CookieConfig.Upgrades and CookieConfig.Upgrades.List or {}) do
-        local ok, state = pcall(CookieRules.upgrade, s, upg, coins)
-        if ok and (state == "buy" or state == "wait") then
-            local price = tonumber(upg.price) or math.huge
-            -- estimate gain as 10% of current CPS (conservative upgrade estimate)
-            local gain  = cps * 0.1
-            options[#options+1] = {
-                kind      = "upgrade",
-                id        = upg.id,
-                amount    = nil,
-                price     = price,
-                score     = gain / price,
-                canAfford = (state == "buy"),
-                secsAway  = math.max(0, price - coins) / cps,
-            }
-        end
-    end
-
-    -- workers
-    for _, prod in ipairs(CookieConfig.Producers and CookieConfig.Producers.List or {}) do
-        local ok1, st1, _, cost1 = pcall(CookieRules.producer, s, prod, coins, 1)
-        if ok1 and (st1 == "buy" or st1 == "wait") and type(cost1) == "number" and cost1 > 0 then
-            local gain = prod.cps or 0
-            if gain > 0 then
-                options[#options+1] = {
-                    kind      = "producer",
-                    id        = prod.id,
-                    prod      = prod,
-                    amount    = 1,
-                    price     = cost1,
-                    score     = gain / cost1,
-                    canAfford = (st1 == "buy"),
-                    secsAway  = math.max(0, cost1 - coins) / cps,
-                }
-            end
-        end
-    end
-
-    if #options == 0 then return end
-
-    -- sort by score descending (best ROI first)
-    table.sort(options, function(a, b) return a.score > b.score end)
-
-    local best = options[1]
-
-    -- if we can afford the best ROI option, buy it (bulk if worker)
-    if best.canAfford then
-        if best.kind == "producer" then
-            -- try to bulk buy as many as possible
-            for _, amt in ipairs({100, 10, 1}) do
-                local ok, state = pcall(CookieRules.producer, s, best.prod, coins, amt)
-                if ok and state == "buy" then buy("producer", best.id, amt); return end
-            end
-        else
-            buy(best.kind, best.id, best.amount)
-        end
-        return
-    end
-
-    -- best is not affordable — check if we can get there within 10 minutes
-    local TEN_MINS = 600
-    if best.secsAway <= TEN_MINS then
-        -- worth saving for — don't buy anything else
-        return
-    end
-
-    -- best takes more than 10 minutes — fall back to the next best affordable option
-    for _, opt in ipairs(options) do
-        if opt ~= best and opt.canAfford then
-            if opt.kind == "producer" then
-                for _, amt in ipairs({100, 10, 1}) do
-                    local ok, state = pcall(CookieRules.producer, s, opt.prod, coins, amt)
-                    if ok and state == "buy" then buy("producer", opt.id, amt); return end
-                end
-            else
-                buy(opt.kind, opt.id, opt.amount)
-            end
-            return
-        end
-    end
-end
-
--- ─── AUTO REBIRTH ────────────────────────────
-local rebirthWhy = "checking..."
-
-local function rebirthReady(s, now)
-    if not CookieConfig or not CookieRules then return false, "modules not loaded" end
-    local minTier = CookieConfig.Game and CookieConfig.Game.RebirthMinWorkbenchTier or 2
-    if (tonumber(player:GetAttribute("WorkbenchTier")) or 0) < minTier then
-        return false, "need Workbench " .. minTier
-    end
-    local earned = math.max(0, cookieCount() - (s.cookies or 0))
-    local ready
-    local ok, r = pcall(CookieRules.rebirthReady, s, earned)
-    if ok then ready = r end
-    if ready == nil then
-        ready = type(s.runEarned) == "number"
-            and type(s.rebirthNeed) == "number"
-            and s.runEarned + earned >= s.rebirthNeed
-    end
-    if not ready then
-        return false, string.format("%s / %s baked",
-            Short((s.runEarned or 0) + earned), Short(s.rebirthNeed or 0))
-    end
-    return true, "ready"
-end
-
-local function doRebirth(s, now)
-    if now < nextRebirth then return end
-    local ok, why = rebirthReady(s, now)
-    rebirthWhy = why
-    if not ok then return end
-    local r = getRemote("CookieRebirth")
-    if not r then rebirthWhy = "remote missing"; return end
-    pcall(r.FireServer, r)
-    nextRebirth = now + 5
-    buyAt = now
-    nextOpen = math.min(nextOpen, now + 1)
-    print("[Cookie] Rebirth triggered!")
-end
-
--- ─── MAIN LOOP ───────────────────────────────
-local conn = RS.Heartbeat:Connect(function()
-    if not running then return end
-    local now = os.clock()
-
-    -- keep factory open
-    local stale = not cookieState or now - cookieAt > 10 or (buyAt and cookieAt < buyAt)
-    if stale then openFactory(now) end
-    if not cookieState then return end
-
-    local s = cookieState
-
-    doRebirth(s, now)
-    clickCookies(now)
-    catchModifier(s, now)
-    claimDaily(s, now)
-    autoBuy(s, now)
-end)
-
--- ─── STOP ────────────────────────────────────
-env.AboveCookieStop = function()
-    running = false
-    if conn       then conn:Disconnect() end
-    if stateConn  then pcall(stateConn.Disconnect,  stateConn)  end
-    if boostConn  then pcall(boostConn.Disconnect,   boostConn)  end
-    local r = getRemote("CookieClose")
-    if r then pcall(r.FireServer, r) end
-    print("[Cookie] Stopped")
-end
-
-print("[Cookie] Running at " .. CPS .. " CPS. Stop: getgenv().AboveCookieStop()")
